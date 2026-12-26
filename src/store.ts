@@ -84,6 +84,10 @@ export class Store {
 
   // ---------- games ----------
 
+  /**
+   * Insert or refresh a day's games. Odds are frozen once a game's card is posted:
+   * the card promises what a pick scores, so a later line must not change it.
+   */
   async upsertGames(day: string, games: GameInfo[]): Promise<void> {
     if (!games.length) return;
     const stmt = this.db.prepare(
@@ -92,10 +96,9 @@ export class Store {
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) " +
         "ON CONFLICT(game_id) DO UPDATE SET " +
         "start_utc = excluded.start_utc, " +
-        "odds = COALESCE(excluded.odds, games.odds), " +
-        "home_ml = COALESCE(excluded.home_ml, games.home_ml), " +
-        "away_ml = COALESCE(excluded.away_ml, games.away_ml), " +
-        "draw_ml = COALESCE(excluded.draw_ml, games.draw_ml)"
+        ["odds", "home_ml", "away_ml", "draw_ml"]
+          .map((c) => `${c} = CASE WHEN games.message_id IS NULL THEN COALESCE(excluded.${c}, games.${c}) ELSE games.${c} END`)
+          .join(", ")
     );
     await this.db.batch(
       games.map((g) =>
@@ -174,19 +177,13 @@ export class Store {
   }
 
   async applyResult(info: GameInfo): Promise<void> {
-    // Also backfill moneylines (rows stored before per-side odds existed get
-    // them here, just in time for grading).
+    // Scores only. The odds stay as they were on the card: see upsertGames.
     await this.db
       .prepare(
-        "UPDATE games SET away_score = ?, home_score = ?, winner = ?, " +
-          "home_ml = COALESCE(home_ml, ?), away_ml = COALESCE(away_ml, ?), " +
-          "draw_ml = COALESCE(draw_ml, ?) " +
+        "UPDATE games SET away_score = ?, home_score = ?, winner = ? " +
           "WHERE game_id = ? AND graded = 0"
       )
-      .bind(
-        info.awayScore, info.homeScore, info.winner,
-        info.homeMl, info.awayMl, info.drawMl, info.gameId
-      )
+      .bind(info.awayScore, info.homeScore, info.winner, info.gameId)
       .run();
   }
 

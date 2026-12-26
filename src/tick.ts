@@ -492,13 +492,25 @@ export async function updateLeaderboard(env: Env, store: Store, channelId: strin
  * Post the day's games — idempotent top-up: games already posted (a stored
  * message_id) are skipped, so re-running after a mid-day /picksetup change
  * posts only what's new. Returns how many game messages were posted.
+ *
+ * `unfinishedOnly` (the tick) skips leagues already fetched and fully posted
+ * today, so retrying one failed league does not ask for the others again.
  */
-export async function postSlate(env: Env, store: Store, channelId: string, day: string): Promise<number> {
+export async function postSlate(
+  env: Env,
+  store: Store,
+  channelId: string,
+  day: string,
+  unfinishedOnly = false
+): Promise<number> {
   const source = sourceFor(env);
   const specs = parseLeagueSpecs((await store.getSetting("leagues")) ?? DEFAULT_LEAGUES);
   const byId = new Map<string, GameInfo>(); // dedupe: "mlb:TOR mlb:STL" fetches mlb twice
   const fetched = new Map<string, GameInfo[]>(); // one call per league, even with several specs
+  const finished = unfinishedOnly ? await finishedLeagues(store, day) : new Set<string>();
+  const failed = new Set<string>();
   for (const spec of specs) {
+    if (finished.has(spec.key)) continue;
     try {
       if (!fetched.has(spec.key)) fetched.set(spec.key, await source.slate(spec.key, day));
       for (const game of filterGames(fetched.get(spec.key)!, spec)) {
@@ -506,13 +518,13 @@ export async function postSlate(env: Env, store: Store, channelId: string, day: 
       }
     } catch (err) {
       console.error(`fetching ${spec.key} slate for ${day} from ${source.name}:`, err);
+      failed.add(spec.key);
     }
   }
   const games = [...byId.values()];
   if (!games.length) {
-    // Mark empty days handled — don't re-ask the source all day.
-    await store.setSetting("last_slate_day", day);
-    console.log(`no games on ${day}`);
+    await recordSlate(store, day, specs, failed);
+    console.log(`no new games on ${day}`);
     return 0;
   }
   const posted = new Set(
@@ -521,7 +533,7 @@ export async function postSlate(env: Env, store: Store, channelId: string, day: 
   await store.upsertGames(day, games);
   const fresh = games.filter((g) => !posted.has(g.gameId));
   if (!fresh.length) {
-    await store.setSetting("last_slate_day", day);
+    await recordSlate(store, day, specs, failed);
     return 0;
   }
   // The Bookie rides every favorite, no exceptions. Beat it.
@@ -585,13 +597,32 @@ export async function postSlate(env: Env, store: Store, channelId: string, day: 
       console.warn(`couldn't post game ${game.gameId} (will top up next tick):`, err);
     }
   }
-  // Flag the day slated only once no game is missing its message — a partial pass
-  // (rate limit, transient error) leaves it unset so the next cron tick tops up
-  // the rest automatically instead of the slate silently staying incomplete.
-  if (!(await store.gamesForDay(day)).some((g) => !g.message_id)) {
-    await store.setSetting("last_slate_day", day);
-  }
+  await recordSlate(store, day, specs, failed);
   return postedCount;
+}
+
+const FINISHED_LEAGUES_KEY = "slate_leagues_finished"; // "<day> nba nhl"
+
+async function finishedLeagues(store: Store, day: string): Promise<Set<string>> {
+  const [on, ...keys] = ((await store.getSetting(FINISHED_LEAGUES_KEY)) ?? "").split(" ");
+  return new Set(on === day ? keys : []);
+}
+
+/**
+ * Flag the day slated only once every league answered (an empty answer counts) and
+ * no game is missing its message. Otherwise the flag stays off, so the next tick
+ * retries what is left instead of the slate silently staying incomplete.
+ */
+async function recordSlate(store: Store, day: string, specs: LeagueSpec[], failed: Set<string>): Promise<void> {
+  const unposted = (await store.gamesForDay(day)).filter((g) => !g.message_id);
+  const open = new Set([...failed, ...unposted.map((g) => g.league)]);
+  const finished = [...new Set(specs.map((s) => s.key))].filter((key) => !open.has(key));
+  await store.setSetting(FINISHED_LEAGUES_KEY, [day, ...finished].join(" "));
+  if (open.size === 0) {
+    await store.setSetting("last_slate_day", day);
+  } else if ((await store.getSetting("last_slate_day")) === day) {
+    await store.setSetting("last_slate_day", ""); // a top-up failed: let the tick finish it
+  }
 }
 
 // ---------- grading ----------
@@ -734,7 +765,7 @@ export async function runTick(env: Env): Promise<void> {
   const { day, hour } = etParts(new Date());
   const last = await store.getSetting("last_slate_day");
   if (last !== day && hour >= SLATE_HOUR) {
-    await postSlate(env, store, channelId, day);
+    await postSlate(env, store, channelId, day, true);
   }
   const source = sourceFor(env);
   const gradeHours = env.GRADE_HOURS ?? (source.quotaBound ? GRADE_HOURS_DEFAULT : "*");
