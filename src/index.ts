@@ -218,15 +218,18 @@ async function handleForgetConfirm(
 ): Promise<Response> {
   const uid = userId(interaction);
   // The DM messages first, while the rows that locate them still exist. A card
-  // that cannot be deleted (DMs since closed) is logged, not fatal.
+  // Discord refuses to delete keeps its row, so asking again can finish the job.
+  const left: string[] = [];
   for (const card of await store.dmCardsForUser(uid)) {
+    if (!card.message_id) continue; // claimed, never sent
     try {
       await deleteMessage(env, card.dm_channel_id, card.message_id);
     } catch (err) {
       console.warn("couldn't delete a DM card during /forgetme:", err);
+      left.push(card.day);
     }
   }
-  const removed = await store.forgetUser(uid);
+  const removed = await store.forgetUser(uid, left);
   // The pinned standings still show them until the next refresh; do it now.
   const channelId = await store.getSetting("channel_id");
   if (channelId) {
@@ -237,7 +240,11 @@ async function handleForgetConfirm(
   return json({
     type: ResponseType.UPDATE_MESSAGE,
     data: {
-      content: `🗑️ Done. ${removed} pick(s) and your whole tap history are gone.`,
+      content:
+        `🗑️ Done. ${removed} pick(s) and your whole tap history are gone.` +
+        (left.length
+          ? ` Discord would not delete ${left.length} pick card(s) in your DMs. Run \`/forgetme\` again later to remove them.`
+          : ""),
       components: [],
     },
   });

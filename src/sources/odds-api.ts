@@ -201,7 +201,6 @@ export function parseScoreEvents(payload: unknown, league: string, day: string, 
   for (const ev of Array.isArray(payload) ? payload : []) {
     const g = base(ev, league, now);
     if (!g || etParts(new Date(g.startUtc)).day !== day) continue;
-    const completed = ev.completed === true;
     const score = (name: string): number | null => {
       const s = Array.isArray(ev.scores) ? ev.scores.find((x: any) => x?.name === name) : null;
       const n = parseInt(String(s?.score), 10);
@@ -209,15 +208,13 @@ export function parseScoreEvents(payload: unknown, league: string, day: string, 
     };
     const homeScore = score(g.home);
     const awayScore = score(g.away);
+    // The source can mark a game completed before its scores arrive. Grading is final,
+    // so such a game waits for the next sweep; voidStale ends the wait if none ever come.
+    const completed = ev.completed === true && homeScore !== null && awayScore !== null;
     let winner: string | null = null;
     if (completed) {
-      if (homeScore !== null && awayScore !== null && homeScore !== awayScore) {
-        winner = homeScore > awayScore ? "home" : "away";
-      } else if (homeScore !== null && homeScore === awayScore && DRAW_LEAGUES.has(league)) {
-        winner = "draw";
-      } else {
-        winner = "void"; // completed with no usable score: nobody scores
-      }
+      if (homeScore !== awayScore) winner = homeScore > awayScore ? "home" : "away";
+      else winner = DRAW_LEAGUES.has(league) ? "draw" : "void"; // level, and no draws in this league
     }
     games.push({ ...g, state: completed ? "post" : g.state, completed, winner, homeScore, awayScore });
   }

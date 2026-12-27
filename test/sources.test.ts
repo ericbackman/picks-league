@@ -165,7 +165,7 @@ describe("parseScoreEvents", () => {
     expect(games[1]).toMatchObject({ completed: false, winner: null, homeScore: null });
   });
 
-  it("calls a level final a draw only in a draw league, else void", () => {
+  it("calls a level final a draw only in a draw league, else void, and waits for missing scores", () => {
     const level = [
       { ...payload[0], scores: [{ name: "Toronto Raptors", score: "2" }, { name: "Boston Celtics", score: "2" }] },
     ];
@@ -174,8 +174,10 @@ describe("parseScoreEvents", () => {
       { ...level[0], home_team: "Canada", away_team: "Mexico", scores: [{ name: "Canada", score: "1" }, { name: "Mexico", score: "1" }] },
     ];
     expect(parseScoreEvents(soccer, "wc", "2026-10-29", NOW)[0].winner).toBe("draw");
-    const noScore = [{ ...payload[0], scores: null }];
-    expect(parseScoreEvents(noScore, "nba", "2026-10-29", NOW)[0].winner).toBe("void");
+    for (const scores of [null, [{ name: "Toronto Raptors", score: "113" }]]) {
+      const early = parseScoreEvents([{ ...payload[0], scores }], "nba", "2026-10-29", NOW)[0];
+      expect(early).toMatchObject({ completed: false, winner: null });
+    }
   });
 });
 
