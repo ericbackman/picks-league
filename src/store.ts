@@ -86,7 +86,9 @@ export class Store {
 
   /**
    * Insert or refresh a day's games. Odds are frozen once a game's card is posted:
-   * the card promises what a pick scores, so a later line must not change it.
+   * the card promises what a pick scores, so a later line must not change it. A
+   * game moved to another day keeps its id and moves with it, or grading would go
+   * on asking for its result on a day it was not played.
    */
   async upsertGames(day: string, games: GameInfo[]): Promise<void> {
     if (!games.length) return;
@@ -96,6 +98,7 @@ export class Store {
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) " +
         "ON CONFLICT(game_id) DO UPDATE SET " +
         "start_utc = excluded.start_utc, " +
+        "day = CASE WHEN games.graded = 0 THEN excluded.day ELSE games.day END, " +
         ["odds", "home_ml", "away_ml", "draw_ml"]
           .map((c) => `${c} = CASE WHEN games.message_id IS NULL THEN COALESCE(excluded.${c}, games.${c}) ELSE games.${c} END`)
           .join(", ")
@@ -188,14 +191,14 @@ export class Store {
   }
 
   /**
-   * Void every game on a day that started before `cutoffIso` and still has no
+   * Void every game of a league on a day that started before `cutoffIso` and still has no
    * result. Returns how many. The next ungradedFinals() pass grades them for
    * nobody and edits their cards to "no contest".
    */
-  async voidStale(day: string, cutoffIso: string): Promise<number> {
+  async voidStale(day: string, league: string, cutoffIso: string): Promise<number> {
     const result = await this.db
-      .prepare("UPDATE games SET winner = 'void' WHERE day = ? AND graded = 0 AND winner IS NULL AND start_utc < ?")
-      .bind(day, cutoffIso)
+      .prepare("UPDATE games SET winner = 'void' WHERE day = ? AND league = ? AND graded = 0 AND winner IS NULL AND start_utc < ?")
+      .bind(day, league, cutoffIso)
       .run();
     return result.meta.changes;
   }
@@ -250,10 +253,11 @@ export class Store {
    * Delete everything stored about one user: current picks, every tap in the
    * audit log, and their DM cards. This is the ONE path that deletes from
    * pick_events (the /forgetme command). Graded games and other players' rows
-   * are untouched; the standings simply stop counting this player. Returns how
-   * many current picks were removed.
+   * are untouched; the standings simply stop counting this player. `keepCards`
+   * names the days whose DM message is still there: those rows are the only way to
+   * find the message again. Returns how many current picks were removed.
    */
-  async forgetUser(userId: string): Promise<number> {
+  async forgetUser(userId: string, keepCards: string[] = []): Promise<number> {
     const row = await this.db
       .prepare("SELECT COUNT(*) AS n FROM picks WHERE user_id = ?")
       .bind(userId)
@@ -261,7 +265,8 @@ export class Store {
     await this.db.batch([
       this.db.prepare("DELETE FROM picks WHERE user_id = ?").bind(userId),
       this.db.prepare("DELETE FROM pick_events WHERE user_id = ?").bind(userId),
-      this.db.prepare("DELETE FROM dm_cards WHERE user_id = ?").bind(userId),
+      this.db.prepare("DELETE FROM dm_cards WHERE user_id = ? AND day NOT IN (SELECT value FROM json_each(?))")
+        .bind(userId, JSON.stringify(keepCards)),
     ]);
     return row?.n ?? 0;
   }

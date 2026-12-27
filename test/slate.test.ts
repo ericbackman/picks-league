@@ -13,6 +13,8 @@ let store: Store;
 let env: Env;
 let ml: { home: number; away: number };
 let down: Set<string>;
+let start: string;
+const START_NEXT_DAY = "2026-11-04T00:00:00Z";
 let asked: string[];
 let posts: string[];
 
@@ -21,7 +23,7 @@ const leagueOf = (url: string) =>
 const feed = (league: string) => [
   {
     id: `${league}1`,
-    commence_time: "2026-11-03T00:00:00Z",
+    commence_time: start,
     home_team: "Toronto",
     away_team: "Boston",
     bookmakers: [
@@ -45,6 +47,7 @@ beforeEach(async () => {
   await store.setSetting("leagues", "nba nhl");
   ml = { home: 100, away: 100 };
   down = new Set();
+  start = "2026-11-03T00:00:00Z";
   asked = [];
   posts = [];
   vi.stubGlobal("fetch", async (input: string | URL, init?: RequestInit) => {
@@ -103,4 +106,19 @@ it("does not call a day empty when every league failed", async () => {
   down = new Set(["nba", "nhl"]);
   await runTick(env);
   expect(await store.getSetting("last_slate_day")).toBeNull();
+});
+
+it("moves a rescheduled game to its new day and keeps its card and picks", async () => {
+  await postSlate(env, store, "c1", DAY);
+  await store.recordPick("nba1", "u1", "Cole", "away");
+  const card = (await row("nba")).message_id;
+  start = START_NEXT_DAY;
+  vi.setSystemTime(new Date("2026-11-03T17:00:00Z"));
+  posts = [];
+  await postSlate(env, store, "c1", "2026-11-03");
+  expect(await store.gamesForDay(DAY)).toEqual([]);
+  const moved = (await store.gamesForDay("2026-11-03")).find((g) => g.league === "nba")!;
+  expect(moved.message_id).toBe(card);
+  expect((await store.picksForGame("nba1")).map((p) => p.user_id)).toContain("u1");
+  expect(posts.filter((p) => p.includes("moved to Tuesday, November 3"))).toHaveLength(2); // one per league
 });

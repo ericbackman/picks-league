@@ -527,10 +527,22 @@ export async function postSlate(
     console.log(`no new games on ${day}`);
     return 0;
   }
-  const posted = new Set(
-    (await store.gamesForDay(day)).filter((g) => g.message_id).map((g) => g.game_id)
-  );
+  const before = new Set((await store.gamesForDay(day)).map((g) => g.game_id));
   await store.upsertGames(day, games);
+  const stored = (await store.gamesForDay(day)).filter((g) => g.message_id);
+  const posted = new Set(stored.map((g) => g.game_id));
+  // A game moved here from another day already has its card, with its picks on it.
+  for (const game of stored.filter((g) => !before.has(g.game_id))) {
+    await refreshGameTally(env, store, game.game_id); // the card shows the new start time
+    const matchup = matchupLabel(game.league, game.away_name, game.home_name);
+    try {
+      await createMessage(env, channelId, {
+        content: `📅 ${matchup} moved to ${prettyDay(day)}, ${fmtEt(game.start_utc)}. Its first card and the picks on it still count.`,
+      });
+    } catch (err) {
+      console.warn(`couldn't announce that game ${game.game_id} moved:`, err);
+    }
+  }
   const fresh = games.filter((g) => !posted.has(g.gameId));
   if (!fresh.length) {
     await recordSlate(store, day, specs, failed);
@@ -627,7 +639,10 @@ async function recordSlate(store: Store, day: string, specs: LeagueSpec[], faile
 
 // ---------- grading ----------
 
-export async function gradePending(env: Env, store: Store, channelId: string): Promise<void> {
+/** Grade what can be graded. False when a results request failed, so the sweep is not finished. */
+export async function gradePending(env: Env, store: Store, channelId: string): Promise<boolean> {
+  const cutoff = new Date(Date.now() - VOID_AFTER_HOURS * 3_600_000).toISOString();
+  let complete = true;
   const source = sourceFor(env);
   let gradedAny = false;
   const visited = new Set<string>();
@@ -639,25 +654,31 @@ export async function gradePending(env: Env, store: Store, channelId: string): P
         infos = await source.results(league, day);
       } catch (err) {
         console.error(`grading fetch ${league} ${day} from ${source.name}:`, err);
+        complete = false; // and nothing is voided: we did not see the results
         continue;
       }
       for (const info of infos) {
         if (info.completed) await store.applyResult(info);
       }
+      const voided = await store.voidStale(day, league, cutoff);
+      if (voided) console.warn(`${voided} ${league} game(s) on ${day} had no result after ${VOID_AFTER_HOURS}h: voided`);
     }
-    const voided = await store.voidStale(day, new Date(Date.now() - VOID_AFTER_HOURS * 3_600_000).toISOString());
-    if (voided) console.warn(`${voided} game(s) on ${day} had no result after ${VOID_AFTER_HOURS}h: voided`);
-    for (const game of await store.ungradedFinals(day)) {
+    const finals = await store.ungradedFinals(day);
+    if (finals.length) {
+      const owed = new Set([...(await owedFinals(store)), ...finals.map((g) => g.game_id)]);
+      await store.setSetting(OWED_KEY, JSON.stringify([...owed]));
+    }
+    for (const game of finals) {
       const picks = await store.picksForGame(game.game_id);
       const points = new Map<string, number>(
         picks.map((p) => [p.user_id, p.side === game.winner ? pointsFor(p.side, game) : 0])
       );
       await store.gradeGame(game.game_id, points);
-      await editFinalMessage(env, channelId, game, picks);
       gradedAny = true;
     }
     await maybeRecap(env, store, channelId, day);
   }
+  await editOwedFinals(env, store, channelId);
 
   // A day whose recap failed to post is fully graded, so the loop above will never
   // see it again — it is driven by what is UNgraded. Sweep the recently finished
@@ -667,10 +688,37 @@ export async function gradePending(env: Env, store: Store, channelId: string): P
   }
   // Standings only move when something graded — refresh the pinned board once.
   if (gradedAny) await updateLeaderboard(env, store, channelId);
+  return complete;
 }
 
-async function editFinalMessage(env: Env, channelId: string, game: GameRow, picks: PickRow[]): Promise<void> {
-  if (!game.message_id) return;
+const OWED_KEY = "finals_to_edit"; // JSON list of game ids
+const OWED_MAX_AGE_MS = 7 * 86_400_000; // then stop asking: Discord is not going to take it
+
+async function owedFinals(store: Store): Promise<string[]> {
+  return JSON.parse((await store.getSetting(OWED_KEY)) ?? "[]");
+}
+
+/**
+ * Turn the card of every graded game into its result, and keep the ones Discord
+ * refused for the next tick. A game is listed BEFORE it is graded, because a
+ * graded game never comes round again and its card would keep its pick buttons.
+ */
+async function editOwedFinals(env: Env, store: Store, channelId: string): Promise<void> {
+  const owed = await owedFinals(store);
+  if (!owed.length) return;
+  const refused: string[] = [];
+  for (const id of owed) {
+    const game = await store.game(id);
+    if (!game) continue;
+    if (await editFinalMessage(env, channelId, game, await store.picksForGame(id))) continue;
+    if (Date.now() - Date.parse(game.start_utc) < OWED_MAX_AGE_MS) refused.push(id);
+  }
+  await store.setSetting(OWED_KEY, JSON.stringify(refused));
+}
+
+/** True when the card is done: edited, never posted, or deleted from the channel. */
+async function editFinalMessage(env: Env, channelId: string, game: GameRow, picks: PickRow[]): Promise<boolean> {
+  if (!game.message_id) return true;
   const icon = LEAGUE_ICONS[game.league] ?? "";
   const soccer = DRAW_LEAGUES.has(game.league);
   let line: string;
@@ -693,8 +741,11 @@ async function editFinalMessage(env: Env, channelId: string, game: GameRow, pick
       embeds: [{ description: line, color: EMBED_COLOR }],
       components: [],
     });
+    return true;
   } catch (err) {
+    if (String(err).includes("HTTP 404")) return true;
     console.warn(`couldn't edit final message for game ${game.game_id}:`, err);
+    return false;
   }
 }
 
@@ -770,7 +821,8 @@ export async function runTick(env: Env): Promise<void> {
   const source = sourceFor(env);
   const gradeHours = env.GRADE_HOURS ?? (source.quotaBound ? GRADE_HOURS_DEFAULT : "*");
   const { due, slot } = gradeDue(gradeHours, day, hour, await store.getSetting("last_grade_slot"));
-  if (!due) return;
-  await gradePending(env, store, channelId);
-  if (slot) await store.setSetting("last_grade_slot", slot);
+  if (!due) return editOwedFinals(env, store, channelId);
+  const complete = await gradePending(env, store, channelId);
+  // A failed request leaves the slot open, so the next tick in this hour asks again.
+  if (slot && complete) await store.setSetting("last_grade_slot", slot);
 }

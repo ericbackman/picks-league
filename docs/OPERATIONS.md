@@ -25,7 +25,7 @@ In Discord: the picks channel shows today's cards (buttons on games that have no
 Every 15 minutes `runTick()` in `src/tick.ts`:
 
 1. If `last_slate_day` is not today (ET) and the ET hour is at or past `SLATE_HOUR`, asks the data source for each configured league's games and posts a card per game, pacing the posts. `last_slate_day` is only written once every game has a card, so a partial post tops itself up on the next tick.
-2. If a grading sweep is due (`GRADE_HOURS`: every tick with `*`, else once per listed ET hour, recorded in `last_grade_slot` only after the sweep finishes), then for every day that still has an ungraded game: fetches that day's results, records finals, grades picks, edits each finished game's card to a compact result, and posts a recap once the whole day is graded.
+2. If a grading sweep is due (`GRADE_HOURS`: every tick with `*`, else once per listed ET hour, recorded in `last_grade_slot` only after a sweep in which every results request answered), then for every day that still has an ungraded game: fetches that day's results, records finals, grades picks, edits each finished game's card to a compact result (a card Discord refuses is kept in `finals_to_edit` and retried every tick for 7 days), and posts a recap once the whole day is graded.
 3. Refreshes the pinned standings when anything graded.
 
 A game with no result 72 hours after its start (postponed, cancelled, or dropped by the source) grades as `void`: nobody scores, the card says so.
